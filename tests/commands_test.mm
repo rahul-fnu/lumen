@@ -103,6 +103,12 @@ int main() {
         check(generic.children.count == 3 && !LMAppMatches(generic, @"tabs").count, "generic app actions");
 
         LMEntry *spotify = LMAppScope(apps[1], commands);
+        check([LMSpotify noActiveDevice:@{@"error": @{@"reason": @"NO_ACTIVE_DEVICE"}}] &&
+              [LMSpotify noActiveDevice:@{@"error": @{@"message": @"Player command failed: No active device found"}}],
+              "Spotify Connect can fall back to local playback when no device is active");
+        check(![LMSpotify noActiveDevice:@{@"error": @{@"message": @"Track not found"}}] &&
+              ![LMSpotify noActiveDevice:@{@"error": NSNull.null}] && ![LMSpotify noActiveDevice:nil],
+              "other API errors must not trigger local playback");
         LMEntry *artist = LMAliasEntry(commands, @"sp Radiohead");
         check(artist.boundCommand.search && [artist.boundCommand.title isEqualToString:@"Play Artist"] &&
               [artist.argument isEqualToString:@"Radiohead"], "inline Spotify artist search");

@@ -170,6 +170,11 @@ not added to the embedding index or sent to a service.
 
 ### Spotify
 
+You don't need to start Spotify first. Lumen opens Spotify for Mac when
+you choose Play or Open in Spotify, not while you type. If Spotify Connect
+has no active player, Lumen plays the selection on your Mac using Apple
+Events. Allow Automation access if macOS prompts you.
+
 Paste a track, playlist or artist link in the main bar to open it directly
 in Spotify. For a Spotify share URL, Open in Chrome is also available.
 **Single-click** a playable result or use **Command-Return** to open the
@@ -190,8 +195,8 @@ Spotify's own search so you can choose what to play there.
    Set the redirect URI to exactly `lumen-spotify://callback`.
 2. In Lumen, choose **Connect Spotify**, paste the public **Client ID** (never
    the client secret) and authorize playback in the browser.
-3. Start Spotify on the device you want to use. Lumen sends submitted names
-   to Spotify's catalog and plays your selection on the active device.
+3. Search by name and select a result. Lumen sends submitted names to
+   Spotify's catalog and uses the active Spotify Connect device when available.
    Paste a playlist link if it isn't in the public catalog.
 
 Lumen uses OAuth with PKCE and only requests `user-modify-playback-state`.

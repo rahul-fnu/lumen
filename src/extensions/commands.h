@@ -47,6 +47,7 @@ typedef void (^LMSearch)(NSString *input, LMMatches done);
 @interface LMSpotify : NSObject <LMExtension>
 + (LMEntry *)openItem:(NSString *)input;
 + (LMEntry *)searchItem:(NSString *)query;
++ (BOOL)noActiveDevice:(NSDictionary *)response;
 @end
 
 NSString *LMEncode(NSString *value);

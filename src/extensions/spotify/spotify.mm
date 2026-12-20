@@ -225,12 +225,13 @@ typedef void (^SpotifyResponse)(NSDictionary *json, NSString *error);
                 [self send:request retry:NO done:done];
             } else if (status == 401) done(nil, connectMessage);
             else if (status == 403) done(nil, @"Check Spotify Premium and access to your Spotify app.");
-            else if (status == 404) done(nil, @"Start Spotify on a device, then try playing again.");
             else if (status == 429) done(nil, @"Spotify request limit reached. Try again later.");
             else if (status == 204) done(@{}, nil);
-            else if (status == 200 && data) {
-                id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr];
-                if ([json isKindOfClass:NSDictionary.class]) done(json, nil);
+            else if (status == 200 || status == 404) {
+                id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nullptr] : nil;
+                NSDictionary *body = [json isKindOfClass:NSDictionary.class] ? json : nil;
+                if (status == 404) done(body, @"Spotify could not find this item or player.");
+                else if (body) done(body, nil);
                 else done(nil, @"Invalid response from Spotify.");
             } else done(nil, [NSString stringWithFormat:@"Spotify request failed (%ld).", (long)status]);
         });
@@ -263,6 +264,35 @@ static LMAction openInSpotify(NSString *uri) {
     };
 }
 
+static void playOnMac(NSString *uri, LMCompletion done) {
+    if (![NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:LMSpotify.bundleIdentifier]) {
+        done(@"No active player. Install Spotify for Mac or use another Spotify Connect device.");
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *warning = nil;
+        LMAutomate(@"spotify", @[uri], &warning);
+        done(warning);
+    });
+}
+
+static void playURI(LMSpotifyClient *client, NSString *uri, LMCompletion done) {
+    if (!clientID()) { playOnMac(uri, done); return; }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
+        [NSURL URLWithString:@"https://api.spotify.com/v1/me/player/play"]];
+    request.HTTPMethod = @"PUT";
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    NSDictionary *body = [uri hasPrefix:@"spotify:track:"] ? @{@"uris": @[uri]} : @{@"context_uri": uri};
+    NSError *error = nil;
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:&error];
+    if (error) { done(error.localizedDescription); return; }
+    [client send:request retry:YES done:^(NSDictionary *json, NSString *error) {
+        // A newly launched client may be available but not active in Spotify Connect.
+        if (error && [LMSpotify noActiveDevice:json]) playOnMac(uri, done);
+        else done(error);
+    }];
+}
+
 static LMEntry *playable(LMSpotifyClient *client, NSString *type, NSString *identifier,
                          NSString *title, NSString *detail) {
     NSString *uri = [NSString stringWithFormat:@"spotify:%@:%@", type, identifier];
@@ -273,27 +303,22 @@ static LMEntry *playable(LMSpotifyClient *client, NSString *type, NSString *iden
     entry.url = [NSURL URLWithString:[NSString stringWithFormat:@"https://open.spotify.com/%@/%@", type, identifier]];
     entry.openInApp = openInSpotify(uri);
     entry.run = ^(NSString *input, LMCompletion done) {
-        if (!clientID()) {
-            if (![NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:LMSpotify.bundleIdentifier]) {
-                done(@"Install Spotify for Mac or connect Spotify Premium.");
-                return;
-            }
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                NSString *warning = nil;
-                LMAutomate(@"spotify", @[uri], &warning);
-                done(warning);
-            });
+        NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+        NSURL *app = [workspace URLForApplicationWithBundleIdentifier:LMSpotify.bundleIdentifier];
+        if (!app || [NSRunningApplication runningApplicationsWithBundleIdentifier:LMSpotify.bundleIdentifier].count) {
+            playURI(client, uri, done);
             return;
         }
-        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:
-            [NSURL URLWithString:@"https://api.spotify.com/v1/me/player/play"]];
-        request.HTTPMethod = @"PUT";
-        [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        NSDictionary *body = song ? @{@"uris": @[uri]} : @{@"context_uri": uri};
-        NSError *error = nil;
-        request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:&error];
-        if (error) { done(error.localizedDescription); return; }
-        [client send:request retry:YES done:^(NSDictionary *json, NSString *error) { done(error); }];
+        NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+        config.createsNewApplicationInstance = NO;
+        config.activates = YES;
+        [workspace openApplicationAtURL:app configuration:config
+            completionHandler:^(NSRunningApplication *running, NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!running || error) { done(error.localizedDescription ?: @"Could not launch Spotify."); return; }
+                    playURI(client, uri, done);
+                });
+            }];
     };
     return entry;
 }
@@ -383,6 +408,14 @@ static void searchSpotify(LMSpotifyClient *client, NSString *type, NSString *que
 
 @implementation LMSpotify
 + (NSString *)bundleIdentifier { return @"com.spotify.client"; }
+
++ (BOOL)noActiveDevice:(NSDictionary *)response {
+    NSDictionary *error = response[@"error"];
+    if (![error isKindOfClass:NSDictionary.class]) return NO;
+    if ([error[@"reason"] isEqual:@"NO_ACTIVE_DEVICE"]) return YES;
+    NSString *message = error[@"message"];
+    return [message isKindOfClass:NSString.class] && [message localizedCaseInsensitiveContainsString:@"no active device"];
+}
 
 + (LMEntry *)openItem:(NSString *)input {
     if (![input hasPrefix:@"spotify:"] && ![input.lowercaseString containsString:@"open.spotify.com/"]) return nil;
