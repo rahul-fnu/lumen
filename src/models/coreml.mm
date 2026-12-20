@@ -1,4 +1,5 @@
 #import <CoreML/CoreML.h>
+#include "model.hpp"
 #include "tokenizer.hpp"
 #include <cmath>
 

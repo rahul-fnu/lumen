@@ -1,17 +1,15 @@
 #pragma once
 
+#include "models/model.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace lumen {
-namespace fs = std::filesystem;
 using Id = uint32_t;
-using Vector = std::array<float, 384>;
 constexpr size_t limit = 8;
 
 struct Item {
@@ -32,17 +30,6 @@ struct Scan {
     std::vector<Item> items;
     size_t errors = 0;
     void append(const std::vector<fs::path>& roots, bool appsOnly);
-};
-
-class Model {
-    struct Impl;
-    std::unique_ptr<Impl> impl;
-public:
-    static fs::path artifact(const fs::path& directory);
-    static const char* indexFile();
-    explicit Model(const fs::path& artifact);
-    ~Model();
-    std::vector<Vector> encode(const std::vector<std::string>& texts) const;
 };
 
 class Index {

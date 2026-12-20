@@ -1,3 +1,4 @@
+#include "engine.hpp"
 #include "vector.hpp"
 #include <utf8proc.h>
 #include <algorithm>

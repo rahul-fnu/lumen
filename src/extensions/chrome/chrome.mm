@@ -1,4 +1,4 @@
-#import "commands.h"
+#import "extensions/commands.h"
 #include <sqlite3.h>
 
 static NSURL *chromeApp() {

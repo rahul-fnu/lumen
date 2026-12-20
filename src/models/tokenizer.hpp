@@ -1,12 +1,15 @@
 #pragma once
 
-#include "engine.hpp"
 #include <utf8proc.h>
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace lumen {
 using Tokens = std::vector<int64_t>;
@@ -21,7 +24,7 @@ class Tokenizer {
     std::unordered_map<std::string, int64_t> vocab;
 
 public:
-    explicit Tokenizer(const fs::path& directory) {
+    explicit Tokenizer(const std::filesystem::path& directory) {
         std::ifstream file(directory / "vocab.txt");
         vocab.reserve(30522);
         int64_t id = 0;

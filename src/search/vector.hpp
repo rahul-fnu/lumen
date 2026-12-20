@@ -1,6 +1,7 @@
 #pragma once
 
-#include "engine.hpp"
+#include "models/model.hpp"
+#include <stdexcept>
 #include <usearch/index_dense.hpp>
 #if defined(__aarch64__)
 #include <arm_neon.h>

@@ -2,7 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const script = fs.readFileSync(`${__dirname}/spotify.js`, "utf8");
+const script = fs.readFileSync(`${__dirname}/../src/extensions/spotify/spotify.js`, "utf8");
 
 test("only explicit Spotify track, playlist and artist URIs reach the player", () => {
     const played = [];

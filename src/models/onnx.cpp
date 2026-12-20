@@ -1,3 +1,4 @@
+#include "model.hpp"
 #include "tokenizer.hpp"
 #include <onnxruntime_cxx_api.h>
 #include <cmath>

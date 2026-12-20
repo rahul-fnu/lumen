@@ -1,4 +1,4 @@
-#import "commands.h"
+#import "extensions/commands.h"
 
 @protocol LMPaletteTarget <NSTextFieldDelegate>
 - (void)openSelection:(id)sender;

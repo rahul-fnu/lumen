@@ -33,7 +33,7 @@ optimization at startup; it does not generate machine code. Generate it on
 the target Mac. Skip `make model` for names and initials only. Restart after
 adding the model. Existing raw `.onnx` installations are still supported.
 
-Model downloads occur during setup only. `deps.sh` checks SHA-256 digests before
+Model downloads occur during setup only. `tools/deps.sh` checks SHA-256 digests before
 using the dependencies. The `.build` folder holds downloaded archives, compiler
 output and test files; it isn't needed to run the installed app.
 
@@ -230,23 +230,38 @@ duplicates. `{query}` prompts for text if no argument is supplied.
 Lumen encodes the text and opens the link only
 when you press Return. An optional `bundleIdentifier` also adds the quicklink
 to that app's Tab menu. Quicklinks open in your default browser and cannot run
-scripts. Native extensions use the `LMExtension` interface in `commands.h`.
+scripts. Native extensions use the `LMExtension` interface in
+[`src/extensions/commands.h`](src/extensions/commands.h).
+
+## Project layout
+
+Run `make` from the repository root. Build outputs stay in `.build/` and
+the two app bundles.
+
+| Directory | Contents |
+| --- | --- |
+| [`src/app/`](src/app/) | macOS entry point, menu bar, hotkey, search panel, session restoration and app metadata |
+| [`src/search/`](src/search/) | File scanning, name ranking and vector search |
+| [`src/models/`](src/models/) | Shared model interface, tokenizer and ONNX/Core ML backends |
+| [`src/extensions/`](src/extensions/) | Command registry, aliases and quicklinks; each provider lives with its automation script |
+| [`tests/`](tests/) | Native search and extension checks, benchmark driver and JavaScript tests |
+| [`tools/`](tools/) | Dependency downloads and model preparation tools |
 
 ## Performance and validation
 
-`engine.cpp` uses packed, normalized UTF-8 names, binary prefix lookup and
+`src/search/engine.cpp` uses packed, normalized UTF-8 names, binary prefix lookup and
 rare-byte substring matching. Name results appear before inference. Queries
 with fewer than three characters or eight name matches bypass the model.
 The UI cancels superseded work before dispatch and ignores stale completions.
 Repeat queries use a bounded in-memory cache without the 16 ms typing delay.
 
-`tokenizer.hpp` implements MiniLM WordPiece tokenization. `model.cpp` runs
-a CPU ONNX session and `coreml.mm` uses Apple's compiled model. Both return
+In `src/models/`, `tokenizer.hpp` implements MiniLM WordPiece tokenization.
+`onnx.cpp` runs a CPU ONNX session and `coreml.mm` uses Apple's compiled model. Both return
 384-dimensional unit vectors. Indexing groups up to 32 similar-length labels
 per batch. First-run embedding of a large collection can take minutes. Refresh
 only embeds changed labels. The next launch memory-maps an unchanged graph.
 
-`vector.hpp` uses float16 storage and float32 accumulation, with ARM NEON
+`src/search/vector.hpp` uses float16 storage and float32 accumulation, with ARM NEON
 and x86 F16C/FMA implementations. USearch scans up to 4,096 labels exactly
 and uses approximate HNSW search above that threshold. Approximate search
 can miss matches. A 50,000-label graph occupies about 44 MiB on disk.
@@ -258,7 +273,7 @@ make bench
 
 On macOS, `make test-extensions` checks app menus, search routing, Spotify
 links and Keychain recovery with an isolated test store. It doesn't access
-your Spotify credentials. `node --test chrome.test.js spotify.test.js`
+your Spotify credentials. `node --test tests/*.test.js`
 exercises the automation scripts with mock applications (Node is only needed
 for these script tests).
 

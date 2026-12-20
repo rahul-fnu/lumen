@@ -1,4 +1,4 @@
-#import "commands.h"
+#import "extensions/commands.h"
 #import <AuthenticationServices/AuthenticationServices.h>
 #import <CommonCrypto/CommonDigest.h>
 #import "spotify_store.h"

@@ -1,6 +1,6 @@
 #import <Carbon/Carbon.h>
 #import "palette.h"
-#include "engine.hpp"
+#include "search/engine.hpp"
 #include "session.hpp"
 
 using namespace lumen;

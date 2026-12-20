@@ -1,6 +1,6 @@
-#import "commands.h"
-#import "spotify_store.h"
-#include "session.hpp"
+#import "extensions/commands.h"
+#import "extensions/spotify/spotify_store.h"
+#include "app/session.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
