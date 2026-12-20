@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key><string>Lumen</string>
+    <key>CFBundleName</key><string>Lumen</string>
+    <key>CFBundleIdentifier</key><string>local.lumen.launcher</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>Control Chrome tabs and windows, or play Spotify links in the desktop app, when you request it.</string>
+    <key>NSDesktopFolderUsageDescription</key><string>Search Desktop names and optionally index plain-text notes locally.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>Search Documents names and optionally index plain-text notes locally.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>Search Downloads names and optionally index plain-text notes locally.</string>
+</dict>
+</plist>
