@@ -140,7 +140,7 @@ static bool extensionIs(const fs::path& path, std::string_view ext) {
 
 bool Scan::includes(const fs::path& relative) {
     bool bundle = false;
-    for (auto& part : relative) {
+    for (const auto& part : relative) {
         if (part.empty()) continue;
         if (bundle || part.native().front() == '.' || part == "node_modules" ||
             part == "__pycache__" || part == "venv") return false;
