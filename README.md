@@ -30,7 +30,7 @@ offline and compares single-query and batched embeddings against the original
 before installing the `.ort` graph and vocabulary under
 `~/Library/Application Support/Lumen/native/`. This avoids repeating graph
 optimization at startup; it does not generate machine code. Generate it on
-the target Mac. Skip `make model` for names and initials only. Restart after
+the target Mac. Skip `make model` for name search without semantic results. Restart after
 adding the model. Existing raw `.onnx` installations are still supported.
 
 Model downloads occur during setup only. `tools/deps.sh` checks SHA-256 digests before
@@ -77,7 +77,11 @@ vector indexes because FP16 and INT8 embeddings can differ. Compare
   file in Finder and **Command-Shift-C** copies a path or link.
 - **Command-R** refreshes the current extension, or the index and quicklinks
   when you're at the main search bar.
-- Try `am` for Activity Monitor. With the model, try `what is draining my battery`,
+- Try `am` for Activity Monitor, `vscode` for Visual Studio Code, `chrme` for
+  Google Chrome or `spotfy` for Spotify. Word prefixes can be in any order:
+  `settings system`, `resume 2026` and `tax return` match System Settings,
+  `2026_Resume_final.pdf` and `tax-return-2025.pdf`.
+- With the model, try `what is draining my battery`,
   `sign a PDF`, or `schedule a meeting`.
 - Right-click the menu bar icon and enable **Search Inside Local Text Notes** to match note passages.
   For example, `winter vacation` can find `abc.md` describing a family ski trip.
@@ -109,6 +113,19 @@ Lumen searches `/Applications`, `/System/Applications`, `~/Applications`,
 Finder, Desktop, Documents and Downloads. Allow folder access in macOS when
 prompted. Hidden entries, symlinks, app internals, `node_modules`, `venv`,
 and `__pycache__` are skipped. It doesn't modify Spotlight settings.
+
+Lumen watches these folders with macOS FSEvents. It batches additions, removals
+and renames into background refreshes, including app installations and replacements.
+Editing file contents triggers a refresh only for `.txt` and `.md` notes with
+note search enabled. Command-R still requests an immediate rescan at the main bar.
+
+Successful opens of local apps, files and folders through Lumen affect ranking
+within each kind of name match. Each open adds one point; scores halve every
+14 days. Lumen keeps up to 256 paths, their scores and a timestamp locally in
+`~/Library/Application Support/Lumen/usage.bin` (owner read/write only).
+This file contains no queries, web links, browser records or file contents.
+Reveal and Copy Path don't count. To reset ranking, quit Lumen and delete
+`usage.bin`. No search or usage history is sent to a service for ranking.
 
 By default, only names, parent folder labels and curated descriptions of common
 Mac apps are embedded. Note search reads up to 8 KiB and four 80-word passages
@@ -255,10 +272,17 @@ the two app bundles.
 ## Performance and validation
 
 `src/search/engine.cpp` uses packed, normalized UTF-8 names, binary prefix lookup and
-rare-byte substring matching. Name results appear before inference. Queries
+rare-byte substring matching. Exact names, prefixes, app initials and substrings
+rank above reordered word prefixes, joined abbreviations and finally up to four
+typo guesses. Punctuation, case changes and transitions between letters and
+digits separate words. Each query word needs a distinct name word. Typos allow
+one edit for 4–7 characters and up to two for longer words, including adjacent
+swaps. Short words and numbers aren't spell-corrected. Fewer edits rank first.
+Name results appear before inference. Queries
 with fewer than three characters or eight name matches bypass the model.
 The UI cancels superseded work before dispatch and ignores stale completions.
-Repeat queries use a bounded in-memory cache without the 16 ms typing delay.
+Repeat queries reuse cached semantic hits without the 16 ms typing delay;
+name ordering always reflects the latest opens.
 
 In `src/models/`, `tokenizer.hpp` implements MiniLM WordPiece tokenization.
 `onnx.cpp` runs a CPU ONNX session and `coreml.mm` uses Apple's compiled model. Both return
@@ -273,6 +297,7 @@ can miss matches. A 50,000-label graph occupies about 44 MiB on disk.
 
 ```sh
 make test
+make bench-names
 make bench
 ```
 
@@ -283,6 +308,10 @@ exercises the automation scripts with mock applications (Node is only needed
 for these script tests).
 
 These engine targets also run on x86-64 Linux with a C++20 toolchain.
+`make bench-names` measures index construction and median/p95 name lookups
+on 50,000 varied names and 50,000 similar report filenames, both with and
+without usage history. It doesn't load a model or build a vector graph.
+`.build/lumen test-usage` isolates the usage and concurrent ranking checks.
 `make bench` reports median and p95 over 100 iterations and recall@8 against
 exhaustive float32 neighbors on 100 clustered synthetic probes. The semantic
 timing includes a filename miss, real query inference and graph retrieval

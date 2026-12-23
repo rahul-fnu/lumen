@@ -2,11 +2,11 @@ BUILD = .build
 SIGN_IDENTITY ?= -
 FLAGS = -O3 -DNDEBUG -fvisibility=hidden -isystem $(BUILD)/include
 CXXFLAGS += $(FLAGS) -Isrc -std=c++20 -Wall -Wextra
-SEARCH_HEADERS = src/search/engine.hpp src/search/vector.hpp src/models/model.hpp
+SEARCH_HEADERS = src/search/engine.hpp src/search/usage.hpp src/search/vector.hpp src/models/model.hpp
 MODEL_HEADERS = src/models/model.hpp src/models/tokenizer.hpp
-COMMON = $(BUILD)/engine.o $(BUILD)/utf8proc.o
+COMMON = $(BUILD)/engine.o $(BUILD)/usage.o $(BUILD)/utf8proc.o
 OBJECTS = $(COMMON) $(BUILD)/onnx.o
-CORE_OBJECTS = $(BUILD)/coreml-engine.o $(BUILD)/coreml-utf8proc.o $(BUILD)/coreml.o
+CORE_OBJECTS = $(BUILD)/coreml-engine.o $(BUILD)/coreml-usage.o $(BUILD)/coreml-utf8proc.o $(BUILD)/coreml.o
 ifeq ($(shell uname -m),x86_64)
 CXXFLAGS += -march=native
 endif
@@ -18,7 +18,7 @@ UI = src/app/launcher.mm src/app/palette.mm $(EXTENSIONS) src/extensions/spotify
 SCRIPTS = src/extensions/chrome/chrome.js src/extensions/spotify/spotify.js
 UI_INPUTS = $(UI) src/app/palette.h src/app/session.hpp src/extensions/commands.h \
 	src/extensions/spotify/spotify_store.h $(SCRIPTS) $(PLIST) LICENSE
-UI_LIBS = -framework AppKit -framework Carbon -framework QuartzCore -framework WebKit -framework AuthenticationServices -framework Security -lsqlite3
+UI_LIBS = -framework AppKit -framework Carbon -framework CoreServices -framework QuartzCore -framework WebKit -framework AuthenticationServices -framework Security -lsqlite3
 CORE_TARGET = -mmacosx-version-min=15.0
 CORE_FLAGS = -fobjc-arc $(CORE_TARGET) -framework CoreML -framework Foundation
 ifeq ($(shell uname -s),Darwin)
@@ -31,7 +31,7 @@ RPATH = -Wl,-rpath,'$$ORIGIN/lib'
 all: $(BUILD)/lumen
 endif
 
-.PHONY: all app model test test-extensions bench compile-model coreml coreml-bench
+.PHONY: all app model test test-extensions bench bench-names compile-model coreml coreml-bench
 $(BUILD)/deps: tools/deps.sh
 	bash $< headers
 	touch $@
@@ -61,7 +61,10 @@ $(BUILD)/coreml-utf8proc.o: FLAGS += $(CORE_TARGET)
 $(BUILD)/utf8proc.o $(BUILD)/coreml-utf8proc.o: $(BUILD)/deps
 	$(CC) $(FLAGS) -c $(BUILD)/include/utf8proc.c -o $@
 
-$(BUILD)/coreml-engine.o $(BUILD)/coreml-cli.o: CXXFLAGS += $(CORE_TARGET)
+$(BUILD)/coreml-engine.o $(BUILD)/coreml-usage.o $(BUILD)/coreml-cli.o: CXXFLAGS += $(CORE_TARGET)
+$(BUILD)/usage.o $(BUILD)/coreml-usage.o: src/search/usage.cpp src/search/usage.hpp $(BUILD)/deps
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD)/engine.o $(BUILD)/coreml-engine.o: src/search/engine.cpp $(SEARCH_HEADERS) $(BUILD)/deps
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -81,6 +84,9 @@ test-extensions:
 
 bench: $(BUILD)/lumen model
 	$(BUILD)/lumen bench
+
+bench-names: $(BUILD)/lumen
+	$(BUILD)/lumen bench-names
 
 app: $(OBJECTS) $(UI_INPUTS)
 	mkdir -p $(APP)/MacOS $(APP)/Frameworks $(APP)/Resources

@@ -1,7 +1,11 @@
 #import <Carbon/Carbon.h>
+#import <CoreServices/CoreServices.h>
 #import "palette.h"
 #include "search/engine.hpp"
 #include "session.hpp"
+#include <fcntl.h>
+#include <string_view>
+#include <unistd.h>
 
 using namespace lumen;
 
@@ -28,6 +32,94 @@ static LMEntry *localEntry(const Item& item) {
 static NSString *const sessionKey = @"LumenLastSearchV1";
 static constexpr EventHotKeyID shortcutID = {0x4c756d6e, 1};
 
+static std::string_view volumePath(std::string_view path) {
+    constexpr std::string_view data = "/System/Volumes/Data";
+    if (path.starts_with("/System/Volumes/Data/")) path.remove_prefix(data.size());
+    while (path.size() > 1 && path.back() == '/') path.remove_suffix(1);
+    return path;
+}
+
+struct WatchPlan {
+    std::vector<fs::path> directories, missing;
+    std::vector<std::string> roots;
+    bool operator==(const WatchPlan&) const = default;
+
+    void add(const fs::path& root) {
+        std::error_code ec;
+        if (!fs::is_directory(root, ec)) {
+            missing.push_back(root);
+            return;
+        }
+        auto resolved = fs::weakly_canonical(root, ec);
+        if (ec) resolved = root;
+        roots.emplace_back(volumePath(root.native()));
+        if (resolved != root) roots.emplace_back(volumePath(resolved.native()));
+        directories.push_back(resolved);
+    }
+
+    bool relevant(std::string_view path, FSEventStreamEventFlags flags, bool notes) const {
+        path = volumePath(path);
+        bool structural = flags & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved |
+                                   kFSEventStreamEventFlagItemRenamed);
+        bool modified = (flags & kFSEventStreamEventFlagItemModified) ||
+            ((flags & kFSEventStreamEventFlagItemInodeMetaMod) && (flags & kFSEventStreamEventFlagItemIsDir));
+        if (!structural && !modified) return false;
+        for (auto& root : roots) {
+            if (path == root) return structural;
+            if (!path.starts_with(root) || path[root.size()] != '/') continue;
+            fs::path relative(path.substr(root.size()+1));
+            if (Scan::relevant(relative, structural, notes && !(flags & kFSEventStreamEventFlagItemIsDir)))
+                return true;
+        }
+        return false;
+    }
+};
+
+// Only the vnode queue touches the sources. A write to the parent is not
+// itself a reason to rescan; check for the missing directory first.
+static void watchMissing(NSString *root, NSMutableDictionary<NSString *, dispatch_source_t> *sources,
+                         dispatch_queue_t queue, dispatch_group_t closing, dispatch_block_t appeared) {
+    fs::path path(root.fileSystemRepresentation);
+    auto child = path;
+    std::error_code ec;
+    while (child != child.root_path() && !fs::is_directory(child.parent_path(), ec))
+        child = child.parent_path();
+    int fd = open(child.parent_path().c_str(), O_EVTONLY | O_CLOEXEC | O_DIRECTORY);
+    if (fd < 0) { NSLog(@"Could not watch for a missing search folder"); return; }
+    auto source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd,
+        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE, queue);
+    if (!source) {
+        close(fd);
+        NSLog(@"Could not create search folder monitor");
+        return;
+    }
+    sources[root] = source;
+    dispatch_group_enter(closing);
+    dispatch_source_set_cancel_handler(source, ^{
+        close(fd);
+        dispatch_group_leave(closing);
+    });
+    __weak NSMutableDictionary<NSString *, dispatch_source_t> *weakSources = sources;
+    void (^probe)(bool) = ^(bool event) {
+        auto monitors = weakSources;
+        dispatch_source_t active = monitors[root];
+        if (!active || dispatch_source_get_handle(active) != uintptr_t(fd)) return;
+        bool moved = event && (dispatch_source_get_data(active) &
+            (DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE));
+        std::error_code error;
+        bool exists = fs::is_directory(path, error);
+        if (!exists && !moved && (child == path || !fs::is_directory(child, error))) return;
+        dispatch_source_cancel(active);
+        [monitors removeObjectForKey:root];
+        if (exists) dispatch_async(dispatch_get_main_queue(), appeared);
+        else watchMissing(root, monitors, queue, closing, appeared);
+    };
+    dispatch_source_set_event_handler(source, ^{ probe(true); });
+    // Cover creation between the scan and registration.
+    dispatch_source_set_registration_handler(source, ^{ probe(false); });
+    dispatch_activate(source);
+}
+
 @interface Launcher : NSObject <NSApplicationDelegate, LMPaletteTarget> {
     LMPalette *_window;
     NSStatusItem *_statusItem;
@@ -36,10 +128,20 @@ static constexpr EventHotKeyID shortcutID = {0x4c756d6e, 1};
     NSRunningApplication *_previousApp;
     EventHandlerRef _hotKeyHandler;
     EventHotKeyRef _hotKey;
-    dispatch_queue_t _queries, _sources;
+    dispatch_queue_t _queries, _sources, _writes, _vnodeQueue;
+    dispatch_group_t _closing;
+    NSMutableDictionary<NSString *, dispatch_source_t> *_parents;
+    std::shared_ptr<Usage> _usage;
+    fs::path _usageFile;
+    FSEventStreamRef _stream;
+    WatchPlan _watch;
+    NSTimer *_refreshTimer;
+    NSTimeInterval _firstChange, _lastAutomatic;
+    BOOL _rewatch, _automatic, _manualPending, _changed;
     std::shared_ptr<Index> _index;
     std::shared_ptr<Model> _model;
     std::atomic<uint64_t> _request;
+    uint64_t _submittedRevision;
     std::atomic_bool _stopping;
     BOOL _loading, _reading, _running, _suspended;
     NSUInteger _sourceVersion;
@@ -52,7 +154,14 @@ static constexpr EventHotKeyID shortcutID = {0x4c756d6e, 1};
     NSString *_warning, *_indexWarning, *_commandWarning;
 }
 - (void)toggle;
+- (void)filesChanged:(size_t)count paths:(char **)paths flags:(const FSEventStreamEventFlags *)flags;
 @end
+
+static void changed(ConstFSEventStreamRef, void *context, size_t count, void *paths,
+                    const FSEventStreamEventFlags flags[], const FSEventStreamEventId[]) {
+    Launcher *launcher = (__bridge Launcher *)context;
+    [launcher filesChanged:count paths:static_cast<char **>(paths) flags:flags];
+}
 
 static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
     EventHotKeyID key{};
@@ -69,8 +178,25 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     _queries = dispatch_queue_create("local.lumen.search", DISPATCH_QUEUE_SERIAL);
     _sources = dispatch_queue_create("local.lumen.sources", DISPATCH_QUEUE_SERIAL);
+    _writes = dispatch_queue_create("local.lumen.usage", DISPATCH_QUEUE_SERIAL);
+    _vnodeQueue = dispatch_queue_create("local.lumen.folders", DISPATCH_QUEUE_SERIAL);
+    _closing = dispatch_group_create();
     _request = 0;
     _stopping = false;
+    _usage = std::make_shared<Usage>();
+    _usageFile = fs::path(NSHomeDirectory().fileSystemRepresentation)/"Library/Application Support/Lumen/usage.bin";
+    _suspended = YES;
+    dispatch_group_async(_closing, _writes, ^{
+        std::error_code ec;
+        if (!self->_usage->load(self->_usageFile) && fs::exists(self->_usageFile, ec))
+            NSLog(@"Could not read local usage history");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self->_stopping.load()) [self startLauncher];
+        });
+    });
+}
+
+- (void)startLauncher {
     NSMenu *bar = [NSMenu new];
     NSMenuItem *root = [bar addItemWithTitle:@"Lumen" action:nullptr keyEquivalent:@""];
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Lumen"];
@@ -273,6 +399,7 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible {
+    if (!_window) return YES;
     if (!_hotKey) [self registerShortcut];
     [self present];
     return NO;
@@ -303,36 +430,149 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
     [self refreshIndex];
 }
 
-- (void)refreshIndex {
+- (void)stopWatching {
+    auto parents = _parents;
+    _parents = nil;
+    dispatch_async(_vnodeQueue, ^{
+        for (dispatch_source_t source in parents.allValues) dispatch_source_cancel(source);
+        [parents removeAllObjects];
+    });
+    if (!_stream) return;
+    FSEventStreamStop(_stream);
+    FSEventStreamInvalidate(_stream);
+    FSEventStreamRelease(_stream);
+    _stream = nullptr;
+}
+
+- (void)watch:(const WatchPlan&)plan since:(FSEventStreamEventId)since restart:(BOOL)restart {
+    if (_stopping.load() || (!restart && plan == _watch && (_stream || plan.directories.empty()))) return;
+    [self stopWatching];
+    _watch = plan;
+    if (!plan.missing.empty()) {
+        _parents = [NSMutableDictionary dictionary];
+        auto parents = _parents;
+        auto queue = _vnodeQueue;
+        auto closing = _closing;
+        __weak Launcher *weakSelf = self;
+        __weak NSMutableDictionary<NSString *, dispatch_source_t> *weakParents = parents;
+        for (auto& root : plan.missing) {
+            NSString *path = ns(root.string());
+            dispatch_async(queue, ^{
+                watchMissing(path, parents, queue, closing, ^{
+                    Launcher *launcher = weakSelf;
+                    if (!launcher || launcher->_stopping.load() || !launcher->_parents ||
+                        launcher->_parents != weakParents) return;
+                    launcher->_rewatch = YES;
+                    [launcher scheduleRefresh];
+                });
+            });
+        }
+    }
+    if (plan.directories.empty()) return;
+    NSMutableOrderedSet<NSString *> *paths = [NSMutableOrderedSet orderedSet];
+    for (auto& dir : plan.directories) [paths addObject:ns(dir.string())];
+    FSEventStreamContext context = {0, (__bridge void *)self, CFRetain, CFRelease, nullptr};
+    auto stream = FSEventStreamCreate(kCFAllocatorDefault, changed, &context,
+        (__bridge CFArrayRef)paths.array, since, 0.35,
+        kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagWatchRoot);
+    if (stream) {
+        FSEventStreamSetDispatchQueue(stream, dispatch_get_main_queue());
+        if (FSEventStreamStart(stream)) {
+            _stream = stream;
+            return;
+        }
+        FSEventStreamInvalidate(stream);
+        FSEventStreamRelease(stream);
+    }
+    NSLog(@"Could not start automatic index refresh");
+}
+
+- (void)filesChanged:(size_t)count paths:(char **)paths flags:(const FSEventStreamEventFlags *)flags {
+    if (_stopping.load()) return;
+    bool notes = _notes.state == NSControlStateValueOn;
+    bool refresh = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (flags[i] & (kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagEventIdsWrapped))
+            _rewatch = YES;
+        if (_rewatch || (flags[i] & (kFSEventStreamEventFlagMustScanSubDirs |
+                kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped)) ||
+            (!refresh && _watch.relevant(paths[i], flags[i], notes))) refresh = true;
+    }
+    if (refresh) [self scheduleRefresh];
+}
+
+- (void)scheduleRefresh {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (!_changed) _firstChange = now;
+    _changed = YES;
     if (_loading) return;
+    // Coalesce bursts, but never slide the deadline indefinitely during a build.
+    NSTimeInterval due = MAX(_lastAutomatic + 5, MIN(now + 0.8, _firstChange + 5));
+    if (_refreshTimer && now >= due) return;
+    [_refreshTimer invalidate];
+    _refreshTimer = [NSTimer scheduledTimerWithTimeInterval:MAX(0.01, due - now)
+        target:self selector:@selector(automaticRefresh:) userInfo:nil repeats:NO];
+}
+
+- (void)automaticRefresh:(NSTimer *)timer {
+    _lastAutomatic = NSProcessInfo.processInfo.systemUptime;
+    [self refreshIndexAutomatically:YES];
+}
+
+- (void)refreshIndex {
+    [self refreshIndexAutomatically:NO];
+}
+
+- (void)refreshIndexAutomatically:(BOOL)automatic {
+    if (_stopping.load()) return;
+    if (_loading) {
+        if (automatic) _changed = YES;
+        else _manualPending = YES;
+        return;
+    }
+    [_refreshTimer invalidate];
+    _refreshTimer = nil;
+    _changed = _manualPending = NO;
     _loading = YES;
-    _notes.enabled = NO;
+    _automatic = automatic;
+    BOOL restart = _rewatch;
+    _rewatch = NO;
     _indexWarning = nil;
     _indexInfo.title = @"Scanning apps and folders...";
     bool notes = _notes.state == NSControlStateValueOn;
     bool initial = !_index;
     fs::path home(NSHomeDirectory().fileSystemRepresentation);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    auto usage = _usage;
+    dispatch_group_async(_closing, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
             NSString *message, *warning = nil;
             try {
-                Scan scan;
-                scan.append({"/Applications", "/System/Applications", home/"Applications"}, true);
+                auto since = FSEventsGetCurrentEventId();
+                std::vector<fs::path> applications{"/Applications", "/System/Applications", home/"Applications"};
+                std::vector<fs::path> folders{home/"Desktop", home/"Documents", home/"Downloads"};
                 fs::path finder = "/System/Library/CoreServices/Finder.app";
+                Scan scan;
+                scan.append(applications, true);
                 if (fs::is_directory(finder)) scan.items.push_back({finder, true});
                 if (initial) {
-                    auto apps = std::make_shared<Index>(scan.items);
+                    auto apps = std::make_shared<Index>(scan.items, usage);
                     dispatch_async(dispatch_get_main_queue(), ^{
                         self->_index = apps;
                         if (!self->_scope) [self lookup];
                     });
                 }
-                scan.append({home/"Desktop", home/"Documents", home/"Downloads"}, false);
-                auto index = std::make_shared<Index>(std::move(scan.items));
+                scan.append(folders, false);
+                WatchPlan plan;
+                for (auto& root : applications) plan.add(root);
+                for (auto& root : folders) plan.add(root);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self watch:plan since:since restart:restart];
+                });
+                auto index = std::make_shared<Index>(std::move(scan.items), usage);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     self->_index = index;
                     self->_indexInfo.title = @"Preparing semantic search...";
-                    if (!self->_scope) [self lookup];
+                    if (!automatic && !self->_scope) [self lookup];
                 });
                 auto data = home/"Library/Application Support/Lumen/native";
                 auto artifact = Model::artifact(data);
@@ -350,11 +590,14 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->_loading = NO;
-                self->_notes.enabled = YES;
-                self->_indexInfo.title = message;
+                self->_indexInfo.title = (self->_stream || self->_watch.directories.empty()) ? message :
+                    [message stringByAppendingString:@" | Automatic refresh unavailable"];
                 self->_indexWarning = warning;
-                if (!self->_scope) [self lookup];
-                if (self->_stopping.load()) [NSApp replyToApplicationShouldTerminate:YES];
+                if (self->_stopping.load()) return;
+                if (self->_manualPending) { [self refreshIndex]; return; }
+                if (!self->_scope && !self->_window.previewing)
+                    [self lookupPreservingRow:automatic];
+                if (self->_changed) [self scheduleRefresh];
             });
         }
     });
@@ -363,12 +606,21 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     [self suspendSearch];
     _stopping = true;
+    [_refreshTimer invalidate];
+    [self stopWatching];
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
     // Free the shortcut before a pending indexing job finishes shutting down.
     if (_hotKey) { UnregisterEventHotKey(_hotKey); _hotKey = nullptr; }
     if (_hotKeyHandler) { RemoveEventHandler(_hotKeyHandler); _hotKeyHandler = nullptr; }
     ++_request;
-    return _loading ? NSTerminateLater : NSTerminateNow;
+    // Queue the notification after all vnode registrations and cancellations.
+    dispatch_group_t closing = _closing;
+    dispatch_async(_vnodeQueue, ^{
+        dispatch_group_notify(closing, dispatch_get_main_queue(), ^{
+            [NSApp replyToApplicationShouldTerminate:YES];
+        });
+    });
+    return NSTerminateLater;
 }
 
 - (void)showCommands:(id)sender {
@@ -423,7 +675,19 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
     });
 }
 
-- (void)showLocal:(Results)results matches:(NSArray<LMEntry *> *)commands query:(NSString *)query {
+- (void)displayLocal:(NSArray<LMEntry *> *)rows empty:(NSString *)empty preserveRow:(BOOL)preserve {
+    LMEntry *selected = _window.selection;
+    if (preserve && selected && rows.count) {
+        NSUInteger row = [rows indexOfObjectPassingTest:^BOOL(LMEntry *entry, NSUInteger, BOOL *) {
+            return selected.url ? [selected.url isEqual:entry.url] : selected == entry;
+        }];
+        _window.restoreRow = row == NSNotFound ? MIN(_window.selectedRow, NSInteger(rows.count - 1)) : NSInteger(row);
+    }
+    [_window displayRows:rows empty:empty];
+}
+
+- (void)showLocal:(Results)results index:(const std::shared_ptr<Index>&)index
+          matches:(NSArray<LMEntry *> *)commands query:(NSString *)query preserveRow:(BOOL)preserve {
     NSMutableArray<LMEntry *> *rows = [NSMutableArray array];
     for (LMEntry *app in _applications) {
         if ([app.title caseInsensitiveCompare:query] == NSOrderedSame ||
@@ -434,18 +698,24 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
         }
     }
     for (size_t i = 0; i < results.size; ++i) {
-        LMEntry *entry = localEntry(_index->items[results.ids[i]]);
+        LMEntry *entry = localEntry(index->items[results.ids[i]]);
         if (![entry.url.path isEqualToString:rows.firstObject.url.path]) [rows addObject:entry];
     }
     NSUInteger offset = 0;
     if (rows.count && [rows.firstObject.title localizedCaseInsensitiveContainsString:query]) offset = 1;
     [rows insertObjects:commands atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(offset, commands.count)]];
     if (results.pending && !rows.count) [_window waitForResults];
-    else [_window displayRows:rows empty:_loading ? @"Indexing..." : @"No matching apps, files or commands"];
+    else [self displayLocal:rows empty:_loading && !_automatic ? @"Indexing..." : @"No matching apps, files or commands"
+                preserveRow:preserve];
 }
 
 - (void)lookup {
+    [self lookupPreservingRow:NO];
+}
+
+- (void)lookupPreservingRow:(BOOL)preserve {
     if (_suspended || !_window.isVisible || _stopping.load()) return;
+    if (preserve && _submittedRevision && _submittedRevision == _request.load()) return;
     uint64_t revision = ++_request;
     NSString *query = [_window.field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (_scope) {
@@ -482,7 +752,7 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
         return;
     }
     NSString *issue = _indexWarning ?: _commandWarning ?: (!_hotKey ? _shortcutInfo.title : nil);
-    _window.status = issue ?: (_loading ? @"Indexing..." : @"Lumen");
+    _window.status = issue ?: (_loading && !_automatic ? @"Indexing..." : @"Lumen");
     if (!query.length) { [_window displayRows:@[] empty:issue]; return; }
     LMEntry *shortcut = LMAliasEntry(_commands, query);
     if (shortcut.argument) {
@@ -496,7 +766,7 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
         NSMutableArray *matches = [NSMutableArray arrayWithObject:shortcut];
         for (size_t i = 0; i < rows.size; ++i)
             [matches addObject:localEntry(index->items[rows.ids[i]])];
-        [_window displayRows:matches empty:nil];
+        [self displayLocal:matches empty:nil preserveRow:preserve];
         return;
     }
     LMEntry *site = [LMChrome websiteForInput:query];
@@ -513,18 +783,20 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
                 else [links addObject:entry];
             }
         }
-        [_window displayRows:links empty:nil];
+        [self displayLocal:links empty:nil preserveRow:preserve];
         return;
     }
     NSArray *commands = query.length >= 2 ? LMFilter(_commands, query, 24) : @[];
-    [self showLocal:rows matches:commands query:query];
+    if (!preserve || !rows.pending || !_window.selection)
+        [self showLocal:rows index:index matches:commands query:query preserveRow:preserve];
     if (!rows.pending) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), _queries, ^{
         if (self->_request.load() != revision) return;
         try {
             auto results = index->search(text);
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (self->_request.load() == revision) [self showLocal:results matches:commands query:query];
+                if (self->_request.load() != revision) return;
+                [self showLocal:results index:index matches:commands query:query preserveRow:preserve];
             });
         } catch (const std::exception& error) {
             NSString *message = [NSString stringWithFormat:@"Search error: %s", error.what()];
@@ -648,6 +920,7 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
     LMEntry *command = item.boundCommand ?: item;
     NSString *text = item.argument ?: [_window.field.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     uint64_t revision = ++_request;
+    _submittedRevision = revision;
     [_window waitForResults];
     _window.status = [@"Searching " stringByAppendingString:command.detail];
     command.search(text, ^(NSArray<LMEntry *> *rows, NSString *error) {
@@ -671,6 +944,7 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
 }
 
 - (void)openSelection:(id)sender {
+    if (_stopping.load()) return;
     LMEntry *item = _window.selection;
     if (!item) return;
     LMEntry *command = item.boundCommand ?: item;
@@ -685,6 +959,12 @@ static OSStatus pressed(EventHandlerCallRef, EventRef event, void *context) {
     } else if (item.openInApp) {
         [self openInApp:nil];
     } else if ([NSWorkspace.sharedWorkspace openURL:item.url]) {
+        if (item.url.isFileURL) {
+            _usage->record(item.url.path.fileSystemRepresentation);
+            dispatch_group_async(_closing, _writes, ^{
+                if (!self->_usage->save(self->_usageFile)) NSLog(@"Could not save local usage history");
+            });
+        }
         [self dismiss];
     } else _window.status = @"Could not open the selected item. Press Command-R to refresh.";
 }
